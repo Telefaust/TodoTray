@@ -1,0 +1,8 @@
+# Сборка
+TodoTray.exe
+*.pdb
+
+# Данные пользователя (на случай запуска из папки репозитория)
+todo.json
+*.json.~tmp
+*conflict*.json
