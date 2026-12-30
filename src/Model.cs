@@ -310,11 +310,17 @@ namespace TodoTray
             var root = new Dictionary<string, object>();
             root["format"] = "todotray";
             root["version"] = FormatVersion;
-            root["tasks"] = Tasks.OrderBy(t => t.Created).ThenBy(t => t.Id, StringComparer.Ordinal)
+            root["tasks"] = Tasks.OrderBy(t => JsonTimestamp(t.Created)).ThenBy(t => t.Id, StringComparer.Ordinal)
                                  .Select(t => (object)t.ToJson()).ToList();
             foreach (var kv in extra)
                 if (!root.ContainsKey(kv.Key)) root[kv.Key] = kv.Value;
             return Json.Write(root);
+        }
+
+        // JSON хранит UTC-метки только с точностью до миллисекунд.
+        static long JsonTimestamp(DateTime value)
+        {
+            return value.ToUniversalTime().Ticks / TimeSpan.TicksPerMillisecond;
         }
 
         /// Сливает remote в Tasks. changed — локальные данные изменились; localAhead — у нас есть то, чего нет в remote.
@@ -328,10 +334,14 @@ namespace TodoTray
                 ids.Add(r.Id);
                 var l = Find(r.Id);
                 if (l == null) { Tasks.Add(r); changed = true; continue; }
-                if (r.Modified > l.Modified) { l.CopyContentFrom(r); changed = true; }
-                else if (l.Modified > r.Modified) localAhead = true;
-                if (r.StateModified > l.StateModified) { l.CopyStateFrom(r); changed = true; }
-                else if (l.StateModified > r.StateModified) localAhead = true;
+                var remoteModified = JsonTimestamp(r.Modified);
+                var localModified = JsonTimestamp(l.Modified);
+                if (remoteModified > localModified) { l.CopyContentFrom(r); changed = true; }
+                else if (localModified > remoteModified) localAhead = true;
+                var remoteStateModified = JsonTimestamp(r.StateModified);
+                var localStateModified = JsonTimestamp(l.StateModified);
+                if (remoteStateModified > localStateModified) { l.CopyStateFrom(r); changed = true; }
+                else if (localStateModified > remoteStateModified) localAhead = true;
             }
             if (Tasks.Any(t => !ids.Contains(t.Id))) localAhead = true;
         }
@@ -393,11 +403,23 @@ namespace TodoTray
                 {
                     Load();          // файл изменили извне — сначала слить
                     if (Error != null) return;
+                    st = seen;
                 }
                 var cut = DateTime.UtcNow - TombstoneTtl;
                 Tasks.RemoveAll(t => t.Deleted && t.Modified < cut);
 
                 var text = Serialize();
+                if (st != null)
+                {
+                    var current = ReadShared(FilePath);
+                    if (Stamp() != st) return; // Следующий Poll перечитает изменившийся файл.
+                    if (string.Equals(text, current, StringComparison.Ordinal))
+                    {
+                        dirty = false;
+                        Error = null;
+                        return;
+                    }
+                }
                 var dir = Path.GetDirectoryName(Path.GetFullPath(FilePath));
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 var tmp = FilePath + ".~tmp";
