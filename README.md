@@ -79,4 +79,4 @@ git push origin v1.0
 
 [MIT](LICENSE) © Andrey "Telefaust" Bogachev
 
-Разработано совместно с Claude (Anthropic).
+Разработано совместно с Claude (Anthropic) и Codex (OpenAI).
