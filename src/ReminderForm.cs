@@ -160,9 +160,13 @@ namespace TodoTray
 
         public void ForceClose()
         {
+            forceClosing = true;
             locked = false;
             Close();
         }
+
+        bool forceClosing;
+        public bool ClosedByUser { get; private set; }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
@@ -180,6 +184,7 @@ namespace TodoTray
         {
             if (locked && e.CloseReason == CloseReason.UserClosing) e.Cancel = true;
             base.OnFormClosing(e);
+            ClosedByUser = !e.Cancel && !forceClosing && e.CloseReason == CloseReason.UserClosing;
         }
     }
 }

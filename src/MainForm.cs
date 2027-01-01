@@ -221,21 +221,18 @@ namespace TodoTray
         {
             var now = DateTime.Now;
             bool changed = false;
+            bool shown = false;
             foreach (var t in store.Tasks.ToList())
             {
                 if (!t.NeedsReminder(now) || reminders.ContainsKey(t.Id)) continue;
-                var key = TaskItem.Key(t.Due(now).Value);
-                t.Notified = key;
-                t.SnoozeUntil = null;
-                t.TouchState();
-                changed = true;
+                var due = t.Due(now).Value;
+                var key = t.ReminderKey(due);
+                changed |= t.MarkReminderShown(due);
                 ShowReminder(t, key);
+                shown = true;
             }
-            if (changed)
-            {
-                store.Save();
-                RebuildList();
-            }
+            if (changed) store.Save();
+            if (shown) RebuildList();
         }
 
         void ShowReminder(TaskItem t, string key)
@@ -248,6 +245,7 @@ namespace TodoTray
                 var task = store.Find(rf.TaskId);
                 if (task != null && !task.IsClosed)
                 {
+                    task.DismissReminder(rf.Key);
                     task.MarkDone(DateTime.Now);
                     store.Save();
                 }
@@ -259,8 +257,8 @@ namespace TodoTray
                 var task = store.Find(rf.TaskId);
                 if (task != null)
                 {
-                    task.SnoozeUntil = DateTime.Now + span;
-                    task.TouchState();
+                    task.DismissReminder(rf.Key);
+                    task.SnoozeReminder(DateTime.Now + span);
                     store.Save();
                 }
                 rf.ForceClose();
@@ -268,24 +266,37 @@ namespace TodoTray
             };
             f.OpenClicked += rf =>
             {
-                rf.ForceClose();
                 var task = store.Find(rf.TaskId);
+                if (task != null)
+                {
+                    task.DismissReminder(rf.Key);
+                    store.Save();
+                }
+                rf.ForceClose();
+                AfterChange(null);
                 if (task != null) { ShowMain(); EditTask(task); }
             };
-            f.FormClosed += (s, e) => reminders.Remove(f.TaskId);
+            f.FormClosed += (s, e) =>
+            {
+                reminders.Remove(f.TaskId);
+                if (!f.ClosedByUser) return;
+                var task = store.Find(f.TaskId);
+                if (task == null) return;
+                task.DismissReminder(f.Key);
+                store.Save();
+            };
             reminders[t.Id] = f;
             f.Show();
         }
 
-        /// Закрыть напоминания по задачам, которые выполнили/удалили/перенесли (в т.ч. на другой машине).
+        /// Закрыть обработанные напоминания и окна, срок которых уже изменился.
         void CheckReminderWindows()
         {
             var now = DateTime.Now;
             foreach (var kv in reminders.ToList())
             {
                 var t = store.Find(kv.Key);
-                var due = t == null ? null : t.Due(now);
-                if (t == null || t.IsClosed || due == null || TaskItem.Key(due.Value) != kv.Value.Key)
+                if (t == null || !t.IsReminderOpen(kv.Value.Key, now))
                     kv.Value.ForceClose();
             }
         }

@@ -20,7 +20,8 @@ namespace TodoTray
         static readonly string[] RepeatNames = { "none", "daily", "weekly", "monthly", "yearly" };
         static readonly HashSet<string> KnownKeys = new HashSet<string> {
             "id", "title", "description", "repeat", "deadline", "done", "doneAt", "time", "weekday", "day",
-            "month", "doneUntil", "created", "modified", "deleted", "notified", "snoozeUntil", "stateModified" };
+            "month", "doneUntil", "created", "modified", "deleted", "notified", "snoozeUntil", "stateModified",
+            "snoozeId", "snoozedAt", "dismissedReminder", "dismissedAt" };
 
         // --- содержимое (сливается по Modified) ---
         public string Id = Guid.NewGuid().ToString("N");
@@ -42,7 +43,11 @@ namespace TodoTray
         // --- состояние напоминания (сливается по StateModified) ---
         public string Notified;                 // ключ повтора/дедлайна, для которого напоминание показано
         public DateTime? SnoozeUntil;           // локальное
+        public string SnoozeId;                 // сохраняется и после показа отложенного напоминания
+        public DateTime? SnoozedAt;             // UTC, приоритет действия над запоздавшим показом
         public DateTime StateModified;          // UTC
+        public string DismissedReminder;
+        public DateTime? DismissedAt;           // UTC, сливается отдельно от показа
 
         public bool IsRecurring { get { return Repeat != RepeatKind.None; } }
         public bool IsClosed { get { return Deleted || (!IsRecurring && Done); } }
@@ -71,8 +76,53 @@ namespace TodoTray
             if (IsClosed) return false;
             var due = Due(now);
             if (due == null || due.Value > now) return false;
+            if (DismissedReminder == ReminderKey(due.Value)) return false;
             if (Notified != Key(due.Value)) return true;
             return SnoozeUntil.HasValue && SnoozeUntil.Value <= now;
+        }
+
+        string SnoozeKey()
+        {
+            return SnoozeId ?? L(SnoozeUntil);
+        }
+
+        public string ReminderKey(DateTime due)
+        {
+            var occurrence = Key(due);
+            var snooze = Notified == occurrence ? SnoozeKey() : null;
+            return snooze == null ? occurrence : occurrence + "/" + snooze;
+        }
+
+        public bool MarkReminderShown(DateTime due)
+        {
+            var occurrence = Key(due);
+            if (Notified == occurrence) return false;
+            Notified = occurrence;
+            SnoozeId = null;
+            SnoozeUntil = null;
+            TouchState();
+            return true;
+        }
+
+        public bool IsReminderOpen(string reminderKey, DateTime now)
+        {
+            var due = Due(now);
+            return !IsClosed && due.HasValue && ReminderKey(due.Value) == reminderKey &&
+                DismissedReminder != reminderKey;
+        }
+
+        public void DismissReminder(string reminderKey)
+        {
+            DismissedReminder = reminderKey;
+            DismissedAt = DateTime.UtcNow;
+        }
+
+        public void SnoozeReminder(DateTime until)
+        {
+            SnoozeId = Guid.NewGuid().ToString("N");
+            SnoozeUntil = until;
+            TouchState();
+            SnoozedAt = StateModified;
         }
 
         public void MarkDone(DateTime now)
@@ -153,7 +203,8 @@ namespace TodoTray
 
         public void CopyStateFrom(TaskItem o)
         {
-            Notified = o.Notified; SnoozeUntil = o.SnoozeUntil; StateModified = o.StateModified;
+            Notified = o.Notified; SnoozeUntil = o.SnoozeUntil; SnoozeId = o.SnoozeId; StateModified = o.StateModified;
+            SnoozedAt = o.SnoozedAt;
         }
 
         // --- сериализация ---
@@ -188,6 +239,13 @@ namespace TodoTray
             d["notified"] = Notified;
             d["snoozeUntil"] = L(SnoozeUntil);
             d["stateModified"] = U(StateModified);
+            if (SnoozeId != null) d["snoozeId"] = SnoozeId;
+            if (SnoozedAt.HasValue) d["snoozedAt"] = U(SnoozedAt.Value);
+            if (DismissedReminder != null && DismissedAt.HasValue)
+            {
+                d["dismissedReminder"] = DismissedReminder;
+                d["dismissedAt"] = U(DismissedAt.Value);
+            }
             foreach (var kv in Extra)
                 if (!d.ContainsKey(kv.Key)) d[kv.Key] = kv.Value;
             return d;
@@ -248,6 +306,10 @@ namespace TodoTray
             t.Notified = GS(d, "notified");
             t.SnoozeUntil = GL(d, "snoozeUntil");
             t.StateModified = GU(d, "stateModified") ?? t.Created;
+            t.SnoozeId = GS(d, "snoozeId");
+            t.SnoozedAt = GU(d, "snoozedAt");
+            t.DismissedReminder = GS(d, "dismissedReminder");
+            t.DismissedAt = GU(d, "dismissedAt");
             foreach (var kv in d)
                 if (!KnownKeys.Contains(kv.Key)) t.Extra[kv.Key] = kv.Value;
             return t;
@@ -338,10 +400,24 @@ namespace TodoTray
                 var localModified = JsonTimestamp(l.Modified);
                 if (remoteModified > localModified) { l.CopyContentFrom(r); changed = true; }
                 else if (localModified > remoteModified) localAhead = true;
-                var remoteStateModified = JsonTimestamp(r.StateModified);
-                var localStateModified = JsonTimestamp(l.StateModified);
-                if (remoteStateModified > localStateModified) { l.CopyStateFrom(r); changed = true; }
-                else if (localStateModified > remoteStateModified) localAhead = true;
+                var stateOrder = JsonTimestamp(r.SnoozedAt ?? DateTime.MinValue)
+                    .CompareTo(JsonTimestamp(l.SnoozedAt ?? DateTime.MinValue));
+                if (stateOrder == 0)
+                    stateOrder = JsonTimestamp(r.StateModified).CompareTo(JsonTimestamp(l.StateModified));
+                if (stateOrder > 0) { l.CopyStateFrom(r); changed = true; }
+                else if (stateOrder < 0) localAhead = true;
+                var remoteDismissedAt = JsonTimestamp(r.DismissedAt ?? DateTime.MinValue);
+                var localDismissedAt = JsonTimestamp(l.DismissedAt ?? DateTime.MinValue);
+                var dismissalOrder = remoteDismissedAt.CompareTo(localDismissedAt);
+                if (dismissalOrder == 0)
+                    dismissalOrder = string.CompareOrdinal(r.DismissedReminder, l.DismissedReminder);
+                if (dismissalOrder > 0)
+                {
+                    l.DismissedReminder = r.DismissedReminder;
+                    l.DismissedAt = r.DismissedAt;
+                    changed = true;
+                }
+                else if (dismissalOrder < 0) localAhead = true;
             }
             if (Tasks.Any(t => !ids.Contains(t.Id))) localAhead = true;
         }
